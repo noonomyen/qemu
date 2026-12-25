@@ -24,6 +24,33 @@
 
 #include "ui/gtk.h"
 
+static const struct {
+    QemuClipboardType type;
+    const char *mime;
+} clipboard_image_types[] = {
+    { QEMU_CLIPBOARD_TYPE_IMAGE_PNG,  "image/png" },
+    { QEMU_CLIPBOARD_TYPE_IMAGE_BMP,  "image/bmp" },
+    { QEMU_CLIPBOARD_TYPE_IMAGE_TIFF, "image/tiff" },
+    { QEMU_CLIPBOARD_TYPE_IMAGE_JPG,  "image/jpeg" },
+};
+
+static const char *gd_clipboard_mime_for_type(QemuClipboardType type)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(clipboard_image_types); i++) {
+        if (clipboard_image_types[i].type == type) {
+            return clipboard_image_types[i].mime;
+        }
+    }
+    return NULL;
+}
+
+typedef struct GdClipboardRequest {
+    QemuClipboardInfo *info;
+    QemuClipboardType type;
+} GdClipboardRequest;
+
 static QemuClipboardSelection gd_find_selection(GtkDisplayState *gd,
                                                 GtkClipboard *clipboard)
 {
@@ -44,10 +71,19 @@ static void gd_clipboard_get_data(GtkClipboard     *clipboard,
 {
     GtkDisplayState *gd = data;
     QemuClipboardSelection s = gd_find_selection(gd, clipboard);
-    QemuClipboardType type = QEMU_CLIPBOARD_TYPE_TEXT;
+    QemuClipboardType type;
     g_autoptr(QemuClipboardInfo) info = NULL;
 
-    info = qemu_clipboard_info_ref(qemu_clipboard_info(s));
+    if (selection_info >= QEMU_CLIPBOARD_TYPE__COUNT) {
+        return;
+    }
+    type = selection_info;
+
+    info = qemu_clipboard_info(s);
+    if (!info) {
+        return;
+    }
+    qemu_clipboard_info_ref(info);
 
     qemu_clipboard_request(info, type);
     while (info == qemu_clipboard_info(s) &&
@@ -56,10 +92,18 @@ static void gd_clipboard_get_data(GtkClipboard     *clipboard,
         main_loop_wait(false);
     }
 
-    if (info == qemu_clipboard_info(s) && gd->cbowner[s]) {
-        gtk_selection_data_set_text(selection_data,
-                                    info->types[type].data,
-                                    info->types[type].size);
+    if (info == qemu_clipboard_info(s) && gd->cbowner[s] &&
+        info->types[type].data) {
+        if (type == QEMU_CLIPBOARD_TYPE_TEXT) {
+            gtk_selection_data_set_text(selection_data,
+                                        info->types[type].data,
+                                        info->types[type].size);
+        } else {
+            GdkAtom target = gtk_selection_data_get_target(selection_data);
+            gtk_selection_data_set(selection_data, target, 8,
+                                   info->types[type].data,
+                                   info->types[type].size);
+        }
     } else {
         /* clipboard owner changed while waiting for the data */
     }
@@ -89,7 +133,15 @@ static void gd_clipboard_update_info(GtkDisplayState *gd,
 
             list = gtk_target_list_new(NULL, 0);
             if (info->types[QEMU_CLIPBOARD_TYPE_TEXT].available) {
-                gtk_target_list_add_text_targets(list, 0);
+                gtk_target_list_add_text_targets(list, QEMU_CLIPBOARD_TYPE_TEXT);
+            }
+            for (size_t i = 0; i < ARRAY_SIZE(clipboard_image_types); i++) {
+                QemuClipboardType t = clipboard_image_types[i].type;
+                if (info->types[t].available) {
+                    GdkAtom atom =
+                        gdk_atom_intern_static_string(clipboard_image_types[i].mime);
+                    gtk_target_list_add(list, atom, 0, t);
+                }
             }
             targets = gtk_target_table_new_from_list(list, &n_targets);
 
@@ -153,10 +205,34 @@ gd_clipboard_request_text_received_callback(GtkClipboard *clipboard,
     qemu_clipboard_info_unref(info);
 }
 
+static void
+gd_clipboard_request_contents_received_callback(GtkClipboard *clipboard,
+                                                GtkSelectionData *selection_data,
+                                                gpointer data)
+{
+    g_autofree GdClipboardRequest *req = data;
+    g_autoptr(QemuClipboardInfo) info = req->info;
+    gint len = 0;
+    const guchar *bytes = selection_data ?
+        gtk_selection_data_get_data_with_length(selection_data, &len) : NULL;
+
+    if (info != qemu_clipboard_info(info->selection)) {
+        return;
+    }
+
+    if (bytes && len > 0) {
+        qemu_clipboard_set_data(info->owner, info, req->type,
+                                len, bytes, true);
+    } else {
+        qemu_clipboard_set_data(info->owner, info, req->type, 0, NULL, true);
+    }
+}
+
 static void gd_clipboard_request(QemuClipboardInfo *info,
                                  QemuClipboardType type)
 {
     GtkDisplayState *gd = container_of(info->owner, GtkDisplayState, cbpeer);
+    const char *mime;
 
     switch (type) {
     case QEMU_CLIPBOARD_TYPE_TEXT:
@@ -164,6 +240,22 @@ static void gd_clipboard_request(QemuClipboardInfo *info,
         gtk_clipboard_request_text(gd->gtkcb[info->selection],
                                    gd_clipboard_request_text_received_callback,
                                    info);
+        break;
+    case QEMU_CLIPBOARD_TYPE_IMAGE_PNG:
+    case QEMU_CLIPBOARD_TYPE_IMAGE_BMP:
+    case QEMU_CLIPBOARD_TYPE_IMAGE_TIFF:
+    case QEMU_CLIPBOARD_TYPE_IMAGE_JPG:
+        mime = gd_clipboard_mime_for_type(type);
+        if (mime) {
+            GdClipboardRequest *req = g_new0(GdClipboardRequest, 1);
+            req->info = qemu_clipboard_info_ref(info);
+            req->type = type;
+            gtk_clipboard_request_contents(
+                gd->gtkcb[info->selection],
+                gdk_atom_intern_static_string(mime),
+                gd_clipboard_request_contents_received_callback,
+                req);
+        }
         break;
     default:
         break;
@@ -179,8 +271,21 @@ static void gd_clipboard_owner_change_targets_received_callback(
     QemuClipboardInfo *info = (QemuClipboardInfo *)data;
 
     if (targets && n_targets > 0) {
+        GdkAtom image_atoms[ARRAY_SIZE(clipboard_image_types)];
+
         if (gtk_targets_include_text(targets, n_targets)) {
             info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
+        }
+        for (size_t j = 0; j < ARRAY_SIZE(clipboard_image_types); j++) {
+            image_atoms[j] =
+                gdk_atom_intern_static_string(clipboard_image_types[j].mime);
+        }
+        for (gint i = 0; i < n_targets; i++) {
+            for (size_t j = 0; j < ARRAY_SIZE(clipboard_image_types); j++) {
+                if (targets[i] == image_atoms[j]) {
+                    info->types[clipboard_image_types[j].type].available = true;
+                }
+            }
         }
     }
 

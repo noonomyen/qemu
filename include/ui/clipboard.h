@@ -16,8 +16,7 @@
  * Typical users are user interfaces (gtk), remote access protocols
  * (vnc) and devices talking to the guest (vdagent).
  *
- * Even though the design allows different data types only plain text
- * is supported for now.
+ * Supports plain text and image formats (PNG, BMP, TIFF, JPEG).
  */
 
 typedef enum QemuClipboardType QemuClipboardType;
@@ -35,10 +34,18 @@ extern const VMStateDescription vmstate_cbinfo;
  * enum QemuClipboardType
  *
  * @QEMU_CLIPBOARD_TYPE_TEXT: text/plain; charset=utf-8
+ * @QEMU_CLIPBOARD_TYPE_IMAGE_PNG: image/png
+ * @QEMU_CLIPBOARD_TYPE_IMAGE_BMP: image/bmp
+ * @QEMU_CLIPBOARD_TYPE_IMAGE_TIFF: image/tiff
+ * @QEMU_CLIPBOARD_TYPE_IMAGE_JPG: image/jpeg
  * @QEMU_CLIPBOARD_TYPE__COUNT: type count.
  */
 enum QemuClipboardType {
     QEMU_CLIPBOARD_TYPE_TEXT,
+    QEMU_CLIPBOARD_TYPE_IMAGE_PNG,
+    QEMU_CLIPBOARD_TYPE_IMAGE_BMP,
+    QEMU_CLIPBOARD_TYPE_IMAGE_TIFF,
+    QEMU_CLIPBOARD_TYPE_IMAGE_JPG,
     QEMU_CLIPBOARD_TYPE__COUNT,
 };
 

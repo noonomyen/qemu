@@ -20,7 +20,7 @@
 
 #include "spice/vd_agent.h"
 
-#define VDAGENT_BUFFER_LIMIT (1 * MiB)
+#define VDAGENT_BUFFER_LIMIT (64 * MiB)
 #define VDAGENT_MOUSE_DEFAULT true
 #define VDAGENT_CLIPBOARD_DEFAULT false
 
@@ -44,6 +44,7 @@ struct VDAgentChardev {
     uint32_t msgsize;
     uint8_t *xbuf;
     uint32_t xoff, xsize;
+    uint64_t xskip;
     GByteArray *outbuf;
 
     /* mouse */
@@ -151,7 +152,7 @@ static void vdagent_send_buf(VDAgentChardev *vd)
 static void vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
 {
     uint8_t *msgbuf = (void *)msg;
-    uint32_t msgsize = sizeof(VDAgentMessage) + msg->size;
+    uint32_t msgsize;
     uint32_t msgoff = 0;
     VDIChunkHeader chunk;
 
@@ -159,7 +160,13 @@ static void vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
 
     msg->protocol = VD_AGENT_PROTOCOL;
 
-    if (vd->outbuf->len + msgsize > VDAGENT_BUFFER_LIMIT) {
+    if (msg->size > VDAGENT_BUFFER_LIMIT - sizeof(VDAgentMessage)) {
+        error_report("message too large, dropping message");
+        return;
+    }
+    msgsize = sizeof(VDAgentMessage) + msg->size;
+
+    if (vd->outbuf->len > VDAGENT_BUFFER_LIMIT - msgsize) {
         error_report("buffer full, dropping message");
         return;
     }
@@ -315,8 +322,39 @@ static uint32_t type_qemu_to_vdagent(enum QemuClipboardType type)
     switch (type) {
     case QEMU_CLIPBOARD_TYPE_TEXT:
         return VD_AGENT_CLIPBOARD_UTF8_TEXT;
+    case QEMU_CLIPBOARD_TYPE_IMAGE_PNG:
+        return VD_AGENT_CLIPBOARD_IMAGE_PNG;
+    case QEMU_CLIPBOARD_TYPE_IMAGE_BMP:
+        return VD_AGENT_CLIPBOARD_IMAGE_BMP;
+    case QEMU_CLIPBOARD_TYPE_IMAGE_TIFF:
+        return VD_AGENT_CLIPBOARD_IMAGE_TIFF;
+    case QEMU_CLIPBOARD_TYPE_IMAGE_JPG:
+        return VD_AGENT_CLIPBOARD_IMAGE_JPG;
     default:
         return VD_AGENT_CLIPBOARD_NONE;
+    }
+}
+
+static bool type_vdagent_to_qemu(uint32_t vtype, QemuClipboardType *qtype)
+{
+    switch (vtype) {
+    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
+        *qtype = QEMU_CLIPBOARD_TYPE_TEXT;
+        return true;
+    case VD_AGENT_CLIPBOARD_IMAGE_PNG:
+        *qtype = QEMU_CLIPBOARD_TYPE_IMAGE_PNG;
+        return true;
+    case VD_AGENT_CLIPBOARD_IMAGE_BMP:
+        *qtype = QEMU_CLIPBOARD_TYPE_IMAGE_BMP;
+        return true;
+    case VD_AGENT_CLIPBOARD_IMAGE_TIFF:
+        *qtype = QEMU_CLIPBOARD_TYPE_IMAGE_TIFF;
+        return true;
+    case VD_AGENT_CLIPBOARD_IMAGE_JPG:
+        *qtype = QEMU_CLIPBOARD_TYPE_IMAGE_JPG;
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -381,31 +419,50 @@ static void vdagent_send_clipboard_release(VDAgentChardev *vd,
     vdagent_send_msg(vd, msg);
 }
 
+static void vdagent_send_empty_clipboard_data(VDAgentChardev *vd,
+                                              QemuClipboardSelection selection,
+                                              QemuClipboardType type);
+
 static void vdagent_send_clipboard_data(VDAgentChardev *vd,
                                         QemuClipboardInfo *info,
                                         QemuClipboardType type)
 {
-    g_autofree VDAgentMessage *msg = g_malloc0(sizeof(VDAgentMessage) +
-                                               sizeof(uint32_t) * 2 +
-                                               info->types[type].size);
+    size_t hdr_size = sizeof(VDAgentMessage) + sizeof(uint32_t) * 2;
+    uint32_t size = info->types[type].size;
+    g_autofree VDAgentMessage *msg = NULL;
+    uint8_t *s;
+    uint32_t *data;
 
-    uint8_t *s = msg->data;
-    uint32_t *data = (uint32_t *)msg->data;
+    if (!have_selection(vd) &&
+        info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
+        return;
+    }
+
+    if (size > VDAGENT_BUFFER_LIMIT - hdr_size) {
+        error_report("clipboard data too large (%u bytes), dropping", size);
+        vdagent_send_empty_clipboard_data(vd, info->selection, type);
+        return;
+    }
+
+    msg = g_malloc(hdr_size + size);
+    memset(msg, 0, hdr_size);
+    s = msg->data;
+    data = (uint32_t *)msg->data;
 
     if (have_selection(vd)) {
         *s = info->selection;
         data++;
         msg->size += sizeof(uint32_t);
-    } else if (info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
-        return;
     }
 
     *data = type_qemu_to_vdagent(type);
     data++;
     msg->size += sizeof(uint32_t);
 
-    memcpy(data, info->types[type].data, info->types[type].size);
-    msg->size += info->types[type].size;
+    if (size) {
+        memcpy(data, info->types[type].data, size);
+        msg->size += size;
+    }
 
     msg->type = VD_AGENT_CLIPBOARD;
     vdagent_send_msg(vd, msg);
@@ -542,13 +599,11 @@ static void vdagent_clipboard_recv_grab(VDAgentChardev *vd, uint8_t s, uint32_t 
         return;
     }
     while (size >= sizeof(uint32_t)) {
+        QemuClipboardType qtype;
+
         trace_vdagent_cb_grab_type(GET_NAME(type_name, *(uint32_t *)data));
-        switch (*(uint32_t *)data) {
-        case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-            info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
-            break;
-        default:
-            break;
+        if (type_vdagent_to_qemu(*(uint32_t *)data, &qtype)) {
+            info->types[qtype].available = true;
         }
         data += sizeof(uint32_t);
         size -= sizeof(uint32_t);
@@ -564,11 +619,7 @@ static void vdagent_clipboard_recv_request(VDAgentChardev *vd, uint8_t s, uint32
     if (size < sizeof(uint32_t)) {
         return;
     }
-    switch (*(uint32_t *)data) {
-    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-        type = QEMU_CLIPBOARD_TYPE_TEXT;
-        break;
-    default:
+    if (!type_vdagent_to_qemu(*(uint32_t *)data, &type)) {
         return;
     }
 
@@ -592,19 +643,19 @@ static void vdagent_clipboard_recv_data(VDAgentChardev *vd, uint8_t s, uint32_t 
     if (size < sizeof(uint32_t)) {
         return;
     }
-    switch (*(uint32_t *)data) {
-    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-        type = QEMU_CLIPBOARD_TYPE_TEXT;
-        break;
-    default:
+    if (!type_vdagent_to_qemu(*(uint32_t *)data, &type)) {
         return;
     }
     data += 4;
     size -= 4;
 
     if (qemu_clipboard_peer_owns(&vd->cbpeer, s)) {
-        qemu_clipboard_set_data(&vd->cbpeer, qemu_clipboard_info(s),
-                                type, size, data, true);
+        QemuClipboardInfo *info = qemu_clipboard_info(s);
+
+        if (info && info->types[type].available &&
+            info->types[type].requested && !info->types[type].data) {
+            qemu_clipboard_set_data(&vd->cbpeer, info, type, size, data, true);
+        }
     }
 }
 
@@ -759,16 +810,30 @@ static void vdagent_reset_xbuf(VDAgentChardev *vd)
     g_clear_pointer(&vd->xbuf, g_free);
     vd->xoff = 0;
     vd->xsize = 0;
+    vd->xskip = 0;
 }
 
 static void vdagent_chr_recv_chunk(VDAgentChardev *vd)
 {
     VDAgentMessage *msg = (void *)vd->msgbuf;
 
+    if (vd->xskip) {
+        if (vd->msgsize >= vd->xskip) {
+            vd->xskip = 0;
+        } else {
+            vd->xskip -= vd->msgsize;
+        }
+        return;
+    }
+
     if (!vd->xsize) {
         if (vd->msgsize < sizeof(*msg)) {
             error_report("%s: message too small: %d < %zd", __func__,
                          vd->msgsize, sizeof(*msg));
+            return;
+        }
+        if (vd->msgsize > VDAGENT_BUFFER_LIMIT) {
+            error_report("%s: chunk too large: %u", __func__, vd->msgsize);
             return;
         }
         if (vd->msgsize == msg->size + sizeof(*msg)) {
@@ -778,11 +843,20 @@ static void vdagent_chr_recv_chunk(VDAgentChardev *vd)
     }
 
     if (!vd->xsize) {
+        if (msg->size > VDAGENT_BUFFER_LIMIT - sizeof(*msg)) {
+            uint64_t total = (uint64_t)sizeof(*msg) + msg->size;
+
+            error_report("%s: message too large: %u", __func__, msg->size);
+            if (total > vd->msgsize) {
+                vd->xskip = total - vd->msgsize;
+            }
+            return;
+        }
         vd->xsize = msg->size + sizeof(*msg);
         vd->xbuf = g_malloc0(vd->xsize);
     }
 
-    if (vd->xoff + vd->msgsize > vd->xsize) {
+    if (vd->msgsize > vd->xsize - vd->xoff) {
         error_report("%s: Oops: %d+%d > %d", __func__,
                      vd->xoff, vd->msgsize, vd->xsize);
         vdagent_reset_xbuf(vd);
@@ -828,6 +902,16 @@ static int vdagent_chr_write(Chardev *chr, const uint8_t *buf, int len)
                 break;
             }
 
+            if (vd->chunk.size > VDAGENT_BUFFER_LIMIT) {
+                error_report("%s: chunk too large: %u", __func__,
+                             vd->chunk.size);
+                vdagent_reset_bufs(vd);
+                vdagent_reset_xbuf(vd);
+                if (vd->connected) {
+                    qemu_chr_be_event(chr, CHR_EVENT_CLOSED);
+                }
+                return ret;
+            }
             assert(vd->msgbuf == NULL);
             vd->msgbuf = g_malloc0(vd->chunk.size);
         }
@@ -865,6 +949,7 @@ static void vdagent_disconnect(VDAgentChardev *vd)
     vd->connected = false;
     g_byte_array_set_size(vd->outbuf, 0);
     vdagent_reset_bufs(vd);
+    vdagent_reset_xbuf(vd);
     vd->caps = 0;
     if (vd->mouse_hs) {
         qemu_input_handler_deactivate(vd->mouse_hs);
