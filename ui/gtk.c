@@ -1001,6 +1001,10 @@ static gboolean gd_motion_event(GtkWidget *widget, GdkEventMotion *motion,
     int wh_surface, ww_surface;
     int ww_widget, wh_widget;
 
+    if (motion->window && gdk_window_get_event_compression(motion->window)) {
+        gdk_window_set_event_compression(motion->window, FALSE);
+    }
+
     if (!vc->gfx.ds) {
         return TRUE;
     }
