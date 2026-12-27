@@ -96,15 +96,27 @@ to_hostmem_region(MemoryRegion *mr)
     return container_of(mr, struct virtio_gpu_virgl_hostmem_region, mr);
 }
 
+static void virtio_gpu_virgl_resume_cmdq(VirtIOGPU *g, bool was_resetting)
+{
+    VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
+
+    if (was_resetting && virtio_queue_ready(g->ctrl_vq)) {
+        vgc->handle_ctrl(VIRTIO_DEVICE(g), g->ctrl_vq);
+    } else {
+        virtio_gpu_process_cmdq(g);
+    }
+}
+
 static void virtio_gpu_virgl_resume_cmdq_bh(void *opaque)
 {
     VirtIOGPU *g = opaque;
+    bool was_resetting = g->renderer_resetting;
 
     if (!virtio_gpu_virgl_update_render_state(g)) {
         return;
     }
 
-    virtio_gpu_process_cmdq(g);
+    virtio_gpu_virgl_resume_cmdq(g, was_resetting);
 }
 
 /*
@@ -1413,8 +1425,14 @@ static void virtio_gpu_fence_poll(void *opaque)
 {
     VirtIOGPU *g = opaque;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    bool was_resetting = g->renderer_resetting;
 
     if (!virtio_gpu_virgl_update_render_state(g)) {
+        return;
+    }
+
+    if (was_resetting && virtio_queue_ready(g->ctrl_vq)) {
+        virtio_gpu_virgl_resume_cmdq(g, true);
         return;
     }
 
@@ -1561,12 +1579,15 @@ bool virtio_gpu_virgl_update_render_state(VirtIOGPU *g)
     case RS_START:
         if (virtio_gpu_virgl_init(g)) {
             gl->renderer_state = RS_INIT_FAILED;
+            g->renderer_resetting = false;
             return false;
         }
 
         gl->renderer_state = RS_INITED;
+        g->renderer_resetting = false;
         break;
     case RS_INIT_FAILED:
+        g->renderer_resetting = false;
         return false;
     case RS_INITED:
         break;

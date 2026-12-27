@@ -102,6 +102,10 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
         virtio_gpu_virgl_reset_scanout(g);
         gl->renderer_state = RS_RESET;
     }
+    g->renderer_resetting = (gl->renderer_state == RS_RESET);
+    if (g->renderer_resetting && gl->fence_poll) {
+        timer_del(gl->fence_poll);
+    }
 }
 
 static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)

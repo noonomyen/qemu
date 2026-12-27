@@ -139,6 +139,13 @@ static void update_cursor(VirtIOGPU *g, struct virtio_gpu_update_cursor *cursor)
                                    cursor->resource_id);
 
     if (!move) {
+        if (cursor->resource_id > 0 &&
+            (!QTAILQ_EMPTY(&g->cmdq) || g->renderer_resetting)) {
+            s->cursor = *cursor;
+            s->cursor_pending = true;
+            return;
+        }
+        s->cursor_pending = false;
         if (!s->current_cursor) {
             s->current_cursor = cursor_alloc(64, 64);
         }
@@ -155,6 +162,9 @@ static void update_cursor(VirtIOGPU *g, struct virtio_gpu_update_cursor *cursor)
     } else {
         s->cursor.pos.x = cursor->pos.x;
         s->cursor.pos.y = cursor->pos.y;
+        if (s->cursor_pending) {
+            return;
+        }
     }
     qemu_console_set_mouse(s->con, cursor->pos.x, cursor->pos.y, cursor->resource_id);
 }
@@ -1294,6 +1304,17 @@ void virtio_gpu_process_cmdq(VirtIOGPU *g)
         }
     }
     g->processing_cmdq = false;
+
+    if (QTAILQ_EMPTY(&g->cmdq) && !g->renderer_resetting) {
+        for (uint32_t i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+            struct virtio_gpu_scanout *s = &g->parent_obj.scanout[i];
+            if (s->cursor_pending) {
+                struct virtio_gpu_update_cursor cursor = s->cursor;
+                s->cursor_pending = false;
+                update_cursor(g, &cursor);
+            }
+        }
+    }
 }
 
 static void virtio_gpu_process_fenceq(VirtIOGPU *g)
@@ -1352,6 +1373,7 @@ static void virtio_gpu_ctrl_bh(void *opaque)
 static void virtio_gpu_handle_cursor(VirtIODevice *vdev, VirtQueue *vq)
 {
     VirtIOGPU *g = VIRTIO_GPU(vdev);
+    VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
     VirtQueueElement *elem;
     size_t s;
     struct virtio_gpu_update_cursor cursor_info;
@@ -1373,6 +1395,11 @@ static void virtio_gpu_handle_cursor(VirtIODevice *vdev, VirtQueue *vq)
                           __func__, s, sizeof(cursor_info));
         } else {
             virtio_gpu_bswap_32(&cursor_info, sizeof(cursor_info));
+            if (cursor_info.hdr.type == VIRTIO_GPU_CMD_UPDATE_CURSOR &&
+                cursor_info.resource_id > 0 &&
+                cursor_info.pos.scanout_id < g->parent_obj.conf.max_outputs) {
+                vgc->handle_ctrl(vdev, g->ctrl_vq);
+            }
             update_cursor(g, &cursor_info);
         }
         virtqueue_push(vq, elem, 0);

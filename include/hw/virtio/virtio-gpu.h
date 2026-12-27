@@ -90,6 +90,7 @@ struct virtio_gpu_scanout {
     int invalidate;
     uint32_t resource_id;
     struct virtio_gpu_update_cursor cursor;
+    bool cursor_pending;
     QEMUCursor *current_cursor;
     struct virtio_gpu_framebuffer fb;
 };
@@ -211,6 +212,7 @@ struct VirtIOGPU {
     uint64_t hostmem;
 
     bool processing_cmdq;
+    bool renderer_resetting;
 
     uint32_t inflight;
     struct {
