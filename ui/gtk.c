@@ -477,21 +477,39 @@ static void gd_mouse_set(DisplayChangeListener *dcl,
     vc->s->last_y = y;
 }
 
+static void gd_cursor_pixbuf_free(guchar *pixels, gpointer data)
+{
+    g_free(pixels);
+}
+
 static void gd_cursor_define(DisplayChangeListener *dcl,
                              QEMUCursor *c)
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
     GdkPixbuf *pixbuf;
     GdkCursor *cursor;
+    g_autofree guchar *rgba = NULL;
+    size_t npixels, i;
 
-    if (!gtk_widget_get_realized(vc->gfx.drawing_area)) {
+    if (!gtk_widget_get_realized(vc->gfx.drawing_area) ||
+        !c->width || !c->height) {
         return;
     }
 
-    pixbuf = gdk_pixbuf_new_from_data((guchar *)(c->data),
+    npixels = (size_t)c->width * c->height;
+    rgba = g_malloc(npixels * 4);
+    for (i = 0; i < npixels; i++) {
+        uint32_t px = c->data[i];
+        rgba[i * 4 + 0] = (px >> 16) & 0xff;
+        rgba[i * 4 + 1] = (px >> 8) & 0xff;
+        rgba[i * 4 + 2] = px & 0xff;
+        rgba[i * 4 + 3] = (px >> 24) & 0xff;
+    }
+
+    pixbuf = gdk_pixbuf_new_from_data(g_steal_pointer(&rgba),
                                       GDK_COLORSPACE_RGB, true, 8,
                                       c->width, c->height, c->width * 4,
-                                      NULL, NULL);
+                                      gd_cursor_pixbuf_free, NULL);
     cursor = gdk_cursor_new_from_pixbuf
         (gtk_widget_get_display(vc->gfx.drawing_area),
          pixbuf, c->hot_x, c->hot_y);
